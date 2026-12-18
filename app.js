@@ -114,6 +114,51 @@ async function openFile(id) {
   }
 }
 
+// files shared in from another app (Android Share menu); the service worker parks them in a cache
+const SHARE_CACHE = 'staff-leave-share';
+async function sharedFiles() {
+  if (!('caches' in window)) return [];
+  try {
+    const c = await caches.open(SHARE_CACHE), out = [];
+    for (const k of await c.keys()) {
+      const r = await c.match(k); if (!r) continue;
+      const blob = await r.blob();
+      out.push(new File([blob], decodeURIComponent(r.headers.get('X-Name') || 'shared.pdf'), { type: r.headers.get('Content-Type') || blob.type }));
+    }
+    return out;
+  } catch { return []; }
+}
+async function clearShared() {
+  try { if ('caches' in window) await caches.delete(SHARE_CACHE); } catch { }
+  if (location.search.includes('shared=')) history.replaceState(null, '', location.pathname);
+}
+async function checkShared() {
+  const files = (await sharedFiles()).filter((f) => f.type === 'application/pdf' || /\.pdf$/i.test(f.name) || f.type.startsWith('image/'));
+  if (!files.length) { if (location.search.includes('shared=')) { await clearShared(); toast('Only PDFs and photos can be shared into this app.'); } return; }
+  if (!S.me || S.me.role !== 'owner') { await clearShared(); toast('Only owners can save shared files as contracts.'); return; }
+  const list = await call('m_staff_list', { p_company: 'all' });
+  S.sheet = { kind: 'shared', files, staff: list.staff.filter((s) => s.status === 'active') };
+  render();
+}
+// one PDF from what was shared: a single PDF as is, photos joined, several PDFs merged
+async function sharedToPdf(files) {
+  const pdfs = files.filter((f) => f.type === 'application/pdf' || /\.pdf$/i.test(f.name)), imgs = files.filter((f) => !pdfs.includes(f));
+  if (pdfs.length === 1 && !imgs.length) return { name: pdfs[0].name, data: await fileToBase64(pdfs[0]), size: pdfs[0].size };
+  const doc = await PDFLib.PDFDocument.create();
+  for (const f of pdfs) {
+    const src = await PDFLib.PDFDocument.load(await f.arrayBuffer(), { ignoreEncryption: true });
+    (await doc.copyPages(src, src.getPageIndices())).forEach((p) => doc.addPage(p));
+  }
+  for (const f of imgs) {
+    const im = await readImage(f, 2000, 0.75);
+    const jpg = await doc.embedJpg(Uint8Array.from(atob(im.data), (c) => c.charCodeAt(0)));
+    const w = 595, h = Math.round(595 * im.h / im.w);
+    doc.addPage([w, h]).drawImage(jpg, { x: 0, y: 0, width: w, height: h });
+  }
+  const data = await doc.saveAsBase64();
+  return { name: (pdfs[0] ? pdfs[0].name.replace(/\.pdf$/i, '') : 'Contract') + '.pdf', data, size: Math.round(data.length * 3 / 4) };
+}
+
 // ------------------------------------------------------------ data loading
 async function boot() {
   S.screen = 'loading'; render();
@@ -135,6 +180,7 @@ async function loadMe() {
   S.screen = 'app';
   if (S.me.role === 'worker' || S.mode === 'self') await loadWorker(); else await loadMgmt();
   render();
+  await checkShared();
 }
 async function loadWorker() {
   const yr = Number(today().slice(0, 4));
@@ -462,7 +508,17 @@ function renderSheet() {
   if (!sh) return '';
   let inner = '';
   const wk = isWorkerView();
-  if (sh.kind === 'image') inner = `<img src="${sh.url}" alt="${esc(sh.name)}" class="full">`;
+  if (sh.kind === 'shared') {
+    inner = `<h2>Save as a contract</h2>
+      <div class="stack-sm">${sh.files.map((f) => `<div class="card row between filerow"><span class="sm"><b>${esc(f.name)}</b><span class="muted block">${f.type.startsWith('image/') ? 'Photo' : 'PDF'} · ${f.size < 1e6 ? Math.max(1, Math.round(f.size / 1e3)) + ' KB' : (f.size / 1e6).toFixed(1) + ' MB'}</span></span></div>`).join('')}</div>
+      ${sh.files.length > 1 ? '<p class="muted sm">These will be joined into one PDF, in this order.</p>' : ''}
+      <form data-submit="sharedSave" class="stack">
+        <label class="fld">Whose contract is this?<select name="staff" required><option value="">Choose a person</option>${sh.staff.map((s) => `<option value="${s.id}">${esc(s.name)} · ${esc(s.code)}</option>`).join('')}</select></label>
+        <p class="muted sm">It becomes their current contract. Older contracts stay in their history.</p>
+        <button class="btn primary big">Save contract</button>
+        <button type="button" class="btn" data-act="sharedDiscard">Don't save</button>
+      </form>`;
+  } else if (sh.kind === 'image') inner = `<img src="${sh.url}" alt="${esc(sh.name)}" class="full">`;
   else if (sh.kind === 'account') {
     const me = S.me, owner = me.role === 'owner';
     inner = `<h2>${esc(me.name)}</h2><p class="muted sm">${esc(me.code)}</p>
@@ -543,7 +599,8 @@ const A = {
   mode: (el) => { S.mode = el.dataset.v; S.form = {}; busy(async () => { await loadMgmt(); render(); }); },
   company: (el) => { S.company = el.dataset.v; localStorage.setItem('sl_company', S.company); S.m.staffId = null; busy(refresh); },
   account: () => { S.sheet = { kind: 'account' }; render(); },
-  closeSheet: () => { if (S.sheet && S.sheet.url) URL.revokeObjectURL(S.sheet.url); S.sheet = null; S.form = {}; render(); },
+  sharedDiscard: () => { S.sheet = null; render(); clearShared(); },
+  closeSheet: () => { if (S.sheet && S.sheet.kind === 'shared') clearShared(); if (S.sheet && S.sheet.url) URL.revokeObjectURL(S.sheet.url); S.sheet = null; S.form = {}; render(); },
   signOut: () => busy(async () => { try { await call('logout'); } catch { } signOutLocal(); render(); }),
   readNotices: () => busy(async () => { await call('read_notices'); S.me.notices = []; render(); }),
   cancelReq: (el) => { if (!confirm(t('confirmCancel'))) return; busy(async () => { await call('cancel_request', { p_id: el.dataset.id }); S.me = await call('me'); await loadWorker(); render(); }); },
@@ -581,6 +638,16 @@ const A = {
 };
 
 const SUBMIT = {
+  sharedSave: async (f) => {
+    const id = f.staff.value, who = S.sheet.staff.find((s) => s.id === id); if (!who) return;
+    if (S.sheet.files.length > 1 || S.sheet.files[0].type.startsWith('image/')) toast('Joining into one PDF…');
+    const pdf = await sharedToPdf(S.sheet.files);
+    if (pdf.size > 6e6) throw Object.assign(new Error(), { code: 'E_FILE_BIG' });
+    await call('m_upload_contract', { p_id: id, p_name: pdf.name, p_mime: 'application/pdf', p_data: pdf.data });
+    S.sheet = null; await clearShared();
+    toast('Contract saved for ' + who.name + '.');
+    S.mode = 'mgmt'; S.mtab = 'workers'; S.m.staffId = id; S.m.detail = null; await refresh();
+  },
   setup: async (f) => {
     if (f.pw.value !== f.pw2.value) return toast('The two passwords are different.');
     const r = await rpc('setup_first_owner', { p_name: f.name.value, p_password: f.pw.value });
